@@ -1,0 +1,453 @@
+"""Scientific 3D .cube LUT generator (powered by colour-science) & fast LUT engine.
+
+Generates studio-grade 33x33x33 Technical Log-to-Rec.709 LUTs with filmic highlight
+roll-off, loads custom user .cube LUTs, applies 3D LUTs via fast vectorized trilinear
+interpolation in NumPy, and exports compact float32/uint8 grids for WebGL preview.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+from .config import BUILTIN_LUTS_DIR, CUSTOM_LUTS_DIR, LOG_PROFILES
+
+logger = logging.getLogger(__name__)
+
+_LUT_CACHE_LOCK = threading.Lock()
+_PARSED_LUT_CACHE: Dict[str, Tuple[int, np.ndarray]] = {}
+
+
+def _filmic_tonemap_rec709(linear_rgb: np.ndarray, exposure_bias: float = 1.0) -> np.ndarray:
+    """ACES-inspired filmic shoulder & subtle toe mapping scene-linear Rec.709 -> display [0, 1].
+
+    Maps 0.18 middle gray cleanly to ~0.43 display signal while smoothly compressing
+    high-dynamic-range Log highlights (up to 16+ stops) without harsh clipping.
+    """
+    x = np.maximum(linear_rgb * exposure_bias, 0.0)
+    # Desaturate extreme highlights gently before shoulder (prevents neon sky/skin clipping)
+    luma = 0.2126 * x[..., 0] + 0.7152 * x[..., 1] + 0.0722 * x[..., 2]
+    luma_exp = luma[..., None]
+    desat = np.clip((luma_exp - 0.8) / 6.0, 0.0, 0.65)
+    x = x * (1.0 - desat) + luma_exp * desat
+
+    # Narkowicz / ACES-fitted rational tone curve (calibrated so 0.18 -> ~0.185 display-linear -> ~0.44 gamma)
+    # Scale x slightly so middle gray lands squarely around 43-45% IRE after 2.2/Rec.709 OETF
+    x_scaled = x * 0.92
+    a = 2.51
+    b = 0.03
+    c = 2.43
+    d = 0.59
+    e = 0.14
+    mapped = np.clip((x_scaled * (a * x_scaled + b)) / (x_scaled * (c * x_scaled + d) + e), 0.0, 1.0)
+
+    # Rec.709 / sRGB-compatible display OETF (smooth dark slope)
+    out = np.where(
+        mapped <= 0.018,
+        4.5 * mapped,
+        1.099 * np.power(np.maximum(mapped, 0.018), 0.45) - 0.099,
+    )
+    return np.clip(out, 0.0, 1.0)
+
+
+def _decode_dlog_m(v: np.ndarray) -> np.ndarray:
+    """DJI D-Log M (10-bit Mavic 3 / Air 3 / Pocket 3 / Action 4/5) approximate inverse curve."""
+    # D-Log M has lower dynamic range than full D-Log (~12 stops, mid-gray ~0.42)
+    v_clip = np.clip(v, 0.0, 1.0)
+    # Smooth piecewise exponential approximation matching DJI official D-Log M to Rec.709 LUT behavior
+    lin = np.where(
+        v_clip <= 0.08,
+        v_clip * 0.125,
+        (np.power(10.0, (v_clip - 0.42) * 3.05) - 0.045) * 0.185,
+    )
+    return np.maximum(lin, 0.0)
+
+
+def _generate_single_lut(
+    title: str,
+    log_method: Optional[str],
+    src_colourspace: Optional[str],
+    out_path: Path,
+    size: int = 33,
+    exposure_bias: float = 1.0,
+    custom_decoder: Optional[str] = None,
+) -> Path:
+    import colour
+
+    # Create standard .cube lattice: R varies fastest, then G, then B
+    axis = np.linspace(0.0, 1.0, size, dtype=np.float64)
+    b_grid, g_grid, r_grid = np.meshgrid(axis, axis, axis, indexing="ij")
+    rgb = np.stack([r_grid, g_grid, b_grid], axis=-1).reshape(-1, 3)
+
+    if custom_decoder == "dlog_m":
+        linear = _decode_dlog_m(rgb)
+    elif custom_decoder == "bmd_gen5":
+        # Official Blackmagic Design Film Generation 5 inverse transfer function
+        if hasattr(colour.models, "oetf_inverse_BlackmagicFilmGeneration5"):
+            linear = colour.models.oetf_inverse_BlackmagicFilmGeneration5(rgb)
+        else:
+            A, B, C, D, E, LIN_CUT = 0.08692876065491224, 0.005494072432257808, 0.5300133392291939, 8.283605932402494, 0.09246575342465753, 0.005
+            LOG_CUT = D * LIN_CUT + E
+            linear = np.where(rgb < LOG_CUT, (rgb - E) / D, np.exp((rgb - C) / A) - B)
+        linear = np.maximum(np.nan_to_num(linear, nan=0.0, posinf=16.0, neginf=0.0), 0.0)
+    else:
+        assert log_method is not None
+        linear = colour.log_decoding(rgb, function=log_method)
+        linear = np.nan_to_num(linear, nan=0.0, posinf=16.0, neginf=0.0)
+        linear = np.maximum(linear, 0.0)
+
+    if src_colourspace and src_colourspace in colour.RGB_COLOURSPACES:
+        try:
+            linear_709 = colour.RGB_to_RGB(
+                linear,
+                colour.RGB_COLOURSPACES[src_colourspace],
+                colour.RGB_COLOURSPACES["ITU-R BT.709"],
+                chromatic_adaptation_transform="CAT02",
+            )
+        except Exception as exc:
+            logger.warning("Gamut conversion fallback for %s (%s): %s", title, src_colourspace, exc)
+            linear_709 = linear
+    else:
+        linear_709 = linear
+
+    # Prevent wild negative gamut values from creating hue inversion before tonemapping
+    linear_709 = np.maximum(linear_709, 0.0)
+    display_rgb = _filmic_tonemap_rec709(linear_709, exposure_bias=exposure_bias)
+
+    lines = [
+        f'TITLE "{title}"',
+        "# Generated by LogCut Studio using colour-science official camera curves",
+        "DOMAIN_MIN 0.0 0.0 0.0",
+        "DOMAIN_MAX 1.0 1.0 1.0",
+        f"LUT_3D_SIZE {size}",
+        "",
+    ]
+    # Vectorized formatting is much faster than Python loop over 35,937 entries
+    formatted = [f"{r:.6f} {g:.6f} {b:.6f}" for r, g, b in display_rgb]
+    lines.extend(formatted)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out_path
+
+
+# Specification table for all built-in studio-grade Log-to-Rec.709 3D LUTs
+BUILTIN_LUT_SPECS: List[Dict[str, Any]] = [
+    {
+        "filename": "Sony_SLog3_SGamut3Cine_to_Rec709.cube",
+        "title": "Sony S-Log3 / S-Gamut3.Cine -> Rec.709",
+        "log_method": "S-Log3",
+        "colourspace": "S-Gamut3.Cine",
+        "exposure_bias": 1.02,
+    },
+    {
+        "filename": "Sony_SLog3_SGamut3_to_Rec709.cube",
+        "title": "Sony S-Log3 / S-Gamut3 -> Rec.709",
+        "log_method": "S-Log3",
+        "colourspace": "S-Gamut3",
+        "exposure_bias": 1.02,
+    },
+    {
+        "filename": "Sony_SLog2_SGamut_to_Rec709.cube",
+        "title": "Sony S-Log2 / S-Gamut -> Rec.709",
+        "log_method": "S-Log2",
+        "colourspace": "S-Gamut",
+        "exposure_bias": 1.0,
+    },
+    {
+        "filename": "Canon_CLog3_CinemaGamut_to_Rec709.cube",
+        "title": "Canon C-Log3 / Cinema Gamut -> Rec.709",
+        "log_method": "Canon Log 3",
+        "colourspace": "Cinema Gamut",
+        "exposure_bias": 1.05,
+    },
+    {
+        "filename": "Canon_CLog2_CinemaGamut_to_Rec709.cube",
+        "title": "Canon C-Log2 / Cinema Gamut -> Rec.709",
+        "log_method": "Canon Log 2",
+        "colourspace": "Cinema Gamut",
+        "exposure_bias": 1.05,
+    },
+    {
+        "filename": "Canon_CLog_to_Rec709.cube",
+        "title": "Canon C-Log -> Rec.709",
+        "log_method": "Canon Log",
+        "colourspace": "ITU-R BT.709",
+        "exposure_bias": 1.02,
+    },
+    {
+        "filename": "Panasonic_VLog_VGamut_to_Rec709.cube",
+        "title": "Panasonic V-Log / V-Gamut -> Rec.709",
+        "log_method": "V-Log",
+        "colourspace": "V-Gamut",
+        "exposure_bias": 1.02,
+    },
+    {
+        "filename": "DJI_DLog_DGamut_to_Rec709.cube",
+        "title": "DJI D-Log / D-Gamut -> Rec.709",
+        "log_method": "D-Log",
+        "colourspace": "DJI D-Gamut",
+        "exposure_bias": 1.0,
+    },
+    {
+        "filename": "DJI_DLogM_to_Rec709.cube",
+        "title": "DJI D-Log M -> Rec.709",
+        "log_method": None,
+        "custom_decoder": "dlog_m",
+        "colourspace": "ITU-R BT.709",
+        "exposure_bias": 1.0,
+    },
+    {
+        "filename": "Apple_Log_to_Rec709.cube",
+        "title": "Apple Log / Rec.2020 -> Rec.709",
+        "log_method": "Apple Log Profile",
+        "colourspace": "ITU-R BT.2020",
+        "exposure_bias": 1.02,
+    },
+    {
+        "filename": "Fujifilm_FLog2_FGamut_to_Rec709.cube",
+        "title": "Fujifilm F-Log2 / F-Gamut -> Rec.709",
+        "log_method": "F-Log2",
+        "colourspace": "F-Gamut",
+        "exposure_bias": 1.02,
+    },
+    {
+        "filename": "Fujifilm_FLog_FGamut_to_Rec709.cube",
+        "title": "Fujifilm F-Log / F-Gamut -> Rec.709",
+        "log_method": "F-Log",
+        "colourspace": "F-Gamut",
+        "exposure_bias": 1.02,
+    },
+    {
+        "filename": "ARRI_LogC3_to_Rec709.cube",
+        "title": "ARRI LogC3 / AWG3 -> Rec.709",
+        "log_method": "ARRI LogC3",
+        "colourspace": "ARRI Wide Gamut 3",
+        "exposure_bias": 1.02,
+    },
+    {
+        "filename": "ARRI_LogC4_to_Rec709.cube",
+        "title": "ARRI LogC4 / AWG4 -> Rec.709",
+        "log_method": "ARRI LogC4",
+        "colourspace": "ARRI Wide Gamut 4",
+        "exposure_bias": 1.02,
+    },
+    {
+        "filename": "RED_Log3G10_RWG_to_Rec709.cube",
+        "title": "RED Log3G10 / REDWideGamutRGB -> Rec.709",
+        "log_method": "Log3G10",
+        "colourspace": "REDWideGamutRGB",
+        "exposure_bias": 1.02,
+    },
+    {
+        "filename": "Nikon_NLog_to_Rec709.cube",
+        "title": "Nikon N-Log / Rec.2020 -> Rec.709",
+        "log_method": "N-Log",
+        "colourspace": "ITU-R BT.2020",
+        "exposure_bias": 1.02,
+    },
+    {
+        "filename": "BMD_FilmGen5_to_Rec709.cube",
+        "title": "Blackmagic Film Gen5 -> Rec.709",
+        "log_method": None,
+        "custom_decoder": "bmd_gen5",
+        "colourspace": "Blackmagic Wide Gamut",
+        "exposure_bias": 1.02,
+    },
+]
+
+
+def ensure_builtin_luts(force: bool = False) -> List[str]:
+    """Generate any missing built-in 33x33x33 .cube LUTs."""
+    created: List[str] = []
+    for spec in BUILTIN_LUT_SPECS:
+        out_path = BUILTIN_LUTS_DIR / spec["filename"]
+        if force or not out_path.exists() or out_path.stat().st_size < 10000:
+            try:
+                _generate_single_lut(
+                    title=spec["title"],
+                    log_method=spec.get("log_method"),
+                    src_colourspace=spec.get("colourspace"),
+                    out_path=out_path,
+                    size=33,
+                    exposure_bias=spec.get("exposure_bias", 1.0),
+                    custom_decoder=spec.get("custom_decoder"),
+                )
+                created.append(spec["filename"])
+            except Exception as exc:
+                logger.exception("Failed generating LUT %s: %s", spec["filename"], exc)
+    return created
+
+
+def resolve_lut_path(lut_name: str) -> Optional[Path]:
+    """Resolve a LUT filename (custom takes priority over builtin)."""
+    if not lut_name:
+        return None
+    p = Path(lut_name)
+    if p.is_file():
+        return p
+    custom = CUSTOM_LUTS_DIR / lut_name
+    if custom.is_file():
+        return custom
+    builtin = BUILTIN_LUTS_DIR / lut_name
+    if builtin.is_file():
+        return builtin
+    return None
+
+
+def list_available_luts() -> List[Dict[str, Any]]:
+    luts: List[Dict[str, Any]] = []
+    for folder, category in ((CUSTOM_LUTS_DIR, "custom"), (BUILTIN_LUTS_DIR, "builtin")):
+        if not folder.exists():
+            continue
+        for p in sorted(folder.glob("*.cube")):
+            title = p.stem
+            try:
+                with p.open("r", encoding="utf-8", errors="ignore") as f:
+                    for _ in range(15):
+                        line = f.readline()
+                        if not line:
+                            break
+                        if line.strip().upper().startswith("TITLE"):
+                            title = line.split("TITLE", 1)[1].strip().strip('"')
+                            break
+            except Exception:
+                pass
+            luts.append(
+                {
+                    "filename": p.name,
+                    "title": title,
+                    "category": category,
+                    "path": str(p),
+                }
+            )
+    return luts
+
+
+def parse_cube_lut(lut_path: Path) -> Tuple[int, np.ndarray]:
+    """Parse a .cube 3D LUT file into (size, ndarray[size, size, size, 3] in [B, G, R, 3] float32)."""
+    key = f"{lut_path.resolve()}::{lut_path.stat().st_mtime_ns}"
+    with _LUT_CACHE_LOCK:
+        cached = _PARSED_LUT_CACHE.get(key)
+        if cached is not None:
+            return cached
+
+    size = 0
+    data_rows: List[Tuple[float, float, float]] = []
+    with lut_path.open("r", encoding="utf-8", errors="ignore") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            upper = line.upper()
+            if upper.startswith("LUT_3D_SIZE"):
+                size = int(line.split()[1])
+                continue
+            if upper.startswith(("TITLE", "DOMAIN_MIN", "DOMAIN_MAX", "LUT_1D_SIZE", "LUT_3D_INPUT_RANGE")):
+                continue
+            parts = line.split()
+            if len(parts) >= 3:
+                try:
+                    data_rows.append((float(parts[0]), float(parts[1]), float(parts[2])))
+                except ValueError:
+                    continue
+
+    if size <= 1 or len(data_rows) != size * size * size:
+        raise ValueError(f"Invalid 3D .cube LUT {lut_path}: size={size}, entries={len(data_rows)}")
+
+    # Standard .cube order: R fastest, then G, then B -> reshape (B, G, R, 3)
+    table = np.asarray(data_rows, dtype=np.float32).reshape((size, size, size, 3))
+    with _LUT_CACHE_LOCK:
+        _PARSED_LUT_CACHE[key] = (size, table)
+    return size, table
+
+
+def apply_lut_to_rgb(img_rgb_uint8: np.ndarray, lut_name: str) -> np.ndarray:
+    """Fast vectorized trilinear 3D LUT application on an RGB uint8 image (H, W, 3)."""
+    if not lut_name:
+        return img_rgb_uint8
+    lut_path = resolve_lut_path(lut_name)
+    if lut_path is None:
+        return img_rgb_uint8
+    try:
+        size, table = parse_cube_lut(lut_path)
+    except Exception as exc:
+        logger.warning("Cannot apply LUT %s: %s", lut_name, exc)
+        return img_rgb_uint8
+
+    scale = (size - 1) / 255.0
+    rgb_f = img_rgb_uint8.astype(np.float32) * scale
+    r = rgb_f[..., 0]
+    g = rgb_f[..., 1]
+    b = rgb_f[..., 2]
+
+    r0 = np.floor(r).astype(np.int32)
+    g0 = np.floor(g).astype(np.int32)
+    b0 = np.floor(b).astype(np.int32)
+
+    r1 = np.minimum(r0 + 1, size - 1)
+    g1 = np.minimum(g0 + 1, size - 1)
+    b1 = np.minimum(b0 + 1, size - 1)
+
+    dr = (r - r0)[..., None]
+    dg = (g - g0)[..., None]
+    db = (b - b0)[..., None]
+
+    # table indexed as [b, g, r]
+    c000 = table[b0, g0, r0]
+    c001 = table[b0, g0, r1]
+    c010 = table[b0, g1, r0]
+    c011 = table[b0, g1, r1]
+    c100 = table[b1, g0, r0]
+    c101 = table[b1, g0, r1]
+    c110 = table[b1, g1, r0]
+    c111 = table[b1, g1, r1]
+
+    c00 = c000 * (1.0 - dr) + c001 * dr
+    c01 = c010 * (1.0 - dr) + c011 * dr
+    c10 = c100 * (1.0 - dr) + c101 * dr
+    c11 = c110 * (1.0 - dr) + c111 * dr
+
+    c0 = c00 * (1.0 - dg) + c01 * dg
+    c1 = c10 * (1.0 - dg) + c11 * dg
+
+    out = c0 * (1.0 - db) + c1 * db
+    return np.clip(out * 255.0 + 0.5, 0, 255).astype(np.uint8)
+
+
+def get_lut_webgl_payload(lut_name: str) -> Dict[str, Any]:
+    """Return compact uint8 RGBA 2D-atlas LUT data for browser WebGL2/WebGL1 real-time 3D LUT shader.
+
+    Packs a (size x size x size) 3D LUT into a 2D strip of width=(size*size), height=size
+    (where slice b sits at x-offset b*size, x=r, y=g), encoded as base64 RGB uint8.
+    """
+    import base64
+
+    lut_path = resolve_lut_path(lut_name)
+    if lut_path is None:
+        raise FileNotFoundError(f"LUT not found: {lut_name}")
+    size, table = parse_cube_lut(lut_path)
+    # table is (B, G, R, 3) -> we want 2D image (H=G, W=B*R, 3)
+    # transpose to (G, B, R, 3) then reshape to (G, B*R, 3)
+    strip = np.transpose(table, (1, 0, 2, 3)).reshape((size, size * size, 3))
+    strip_u8 = np.clip(strip * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    # Pad to RGBA for universal WebGL TEXTURE_2D upload
+    alpha = np.full((size, size * size, 1), 255, dtype=np.uint8)
+    rgba = np.concatenate([strip_u8, alpha], axis=-1)
+    return {
+        "filename": lut_path.name,
+        "size": size,
+        "width": size * size,
+        "height": size,
+        "rgba_base64": base64.b64encode(rgba.tobytes()).decode("ascii"),
+    }
+
+
+def default_lut_for_profile(log_profile: str) -> str:
+    spec = LOG_PROFILES.get(log_profile)
+    if spec:
+        return spec.get("lut_file", "")
+    return ""

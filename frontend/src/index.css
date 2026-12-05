@@ -1,0 +1,28 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #2c3340 #0e1116;
+  }
+  *::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  *::-webkit-scrollbar-track {
+    background: #0e1116;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: #2c3340;
+    border-radius: 4px;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background: #3f4859;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

@@ -1,0 +1,30 @@
+# Portable runtime, virtual environments & caches (kept strictly local, never pushed to GitHub)
+runtime/
+.venv/
+venv/
+cache/
+models/
+bin/*.exe
+bin/*.dll
+
+# Local SQLite database, generated thumbnails, sprites, proxies, exports & synthetic test media
+data/
+tests/sample_log_card/
+
+# Generated built-in LUTs can be regenerated automatically on first launch via colour-science,
+# while custom user LUTs stay local
+luts/builtin/*.cube
+luts/custom/*.cube
+
+# Node & frontend build artifacts
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Python & IDE junk
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db
+*.log
