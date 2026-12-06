@@ -1,6 +1,22 @@
-# LogCut Studio（灰片快剪工作台）
+# LogCut Studio（Premiere Pro 大素材两级快剪流水线 + 本地工作台）
 
-专为 **Adobe Premiere Pro** 和 **大体积灰片（Log）剪辑流程** 设计的 100% 本地化素材整理、质检、AI 检索、硬件代理与粗剪桥接工作台。所有模型、缓存、代理和导出均锁定在当前程序目录，不占用 C 盘空间，适配 **8GB 显存及以上 NVIDIA GPU（RTX 5060 / 5080 / 40xx / 30xx）**。
+专为 **Adobe Premiere Pro** 和 **几百 G 原始素材 / 灰片（Log）** 打造的 100% 本地化预处理工具链、AI 对话专属 **Skill** 与可选暗房工作台。所有模型、运行时、缓存与输出均锁定在本目录，不占 C 盘，同时适配 **RTX 5060 (8GB)** 与 **RTX 5080 (16GB)**。
+
+## 推荐用法：AI 对话 + Skill 两级看片流水线（最快、最省额度、免挂 LUT）
+
+不用进复杂网页点按钮，直接在 Antigravity 对话中发出素材目录与剪辑要求即可，由专属 Skill ([skills/premiere-footage-pipeline/SKILL.md](skills/premiere-footage-pipeline/SKILL.md)) 调度统一 CLI ([cli/pr_pipe.py](cli/pr_pipe.py)) 完成：
+
+1. **第一级（本地显卡离线跑，零 API 额度、零隐私外泄）**
+   - `pr_pipe.py scan`：多线程扫描相机卡 + 解析 **Sony `M01.XML`** + 免 LUT 物理质检（剔除失焦、剧烈抖动、黑屏/过曝，切出精确可用区间）。
+   - `pr_pipe.py log-shots`：启动便携版 **`llama.cpp` CUDA + `Qwen3-VL-4B-Instruct` (Q4_K_M, ~3.4GB 显存)**，批量把几百 G 视频压缩为一份几百 KB 的**结构化中文镜头台账** `shot_log.md`（景别、运镜、主体动作、光线环境、氛围用途），跑完自动释放显存；也支持 `--backend api` 切至云端 OpenAI 兼容视觉 API。
+   - `pr_pipe.py transcribe`：本地 **Faster-Whisper CUDA** 语音转逐字稿 `transcripts.md`。
+2. **第二级（云端强模型精看候选拼图 + 多轨 PR XML 出粗剪）**
+   - AI 先秒读 `summary.md` + `shot_log.md` + `transcripts.md`，将几百条素材缩成 10–30 条候选；
+   - `pr_pipe.py contact-sheet`：仅对候选抽取 1–3 张带时间戳拼图（或对关键镜按 1fps 抽细看条），由对话里的强模型亲眼确认构图、微表情和动作卡点；
+   - `pr_pipe.py build-xml`：编译多轨剪辑方案 `cut_plan.json`（`V1` 主线 A-roll、`V2` B-roll 覆盖、`V3` 禁用备选、自动分箱、双向音画链接 + 同步 `.srt` 字幕）为 **Premiere Pro 2026 FCP7 XMEML v5**；
+   - `pr_pipe.py proxy`：按需生成短 GOP 无 B 帧干净 NVENC 代理（默认不套 LUT，保时间码与 4 声道音频）。
+
+> 如需纯本地网页界面看片，仍保留了可选的 Web 暗房工作台（双击 `启动_LogCutStudio.bat`）。
 
 ## 核心功能
 

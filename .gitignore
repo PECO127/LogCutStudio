@@ -6,6 +6,7 @@ cache/
 models/
 bin/*.exe
 bin/*.dll
+bin/llama/
 
 # Local SQLite database, generated thumbnails, sprites, proxies, exports & synthetic test media
 data/
