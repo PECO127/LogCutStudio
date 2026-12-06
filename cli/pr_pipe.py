@@ -36,22 +36,22 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "backend"))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from app.config import FFMPEG_EXE, configure_e_drive_env
-from app.premiere_bridge import (
-    _add_rate,
-    _fps_to_xmeml_rate,
-    _pretty_xml,
-    _sec_to_frames,
-    _sub,
-    _tc_to_frames,
-    _win_path_to_pathurl,
-    _format_srt,
+from cli.media_probe import FFMPEG_EXE, configure_local_env, scan_folders_parallel
+from cli.premiere_xml import (
+    add_rate as _add_rate,
+    format_srt as _format_srt,
+    fps_to_xmeml_rate as _fps_to_xmeml_rate,
+    pretty_xmeml as _pretty_xml,
+    sec_to_frames as _sec_to_frames,
+    sub_el as _sub,
+    tc_to_frames as _tc_to_frames,
+    win_path_to_pathurl as _win_path_to_pathurl,
 )
-from app.scanner import scan_folders_parallel
 
-configure_e_drive_env()
+configure_local_env()
 
 import cv2
 import numpy as np
@@ -715,15 +715,15 @@ def cmd_log_shots(args: argparse.Namespace) -> None:
 # ---------------------------- 3. FASTER-WHISPER TRANSCRIPTION ----------------------------
 
 def cmd_transcribe(args: argparse.Namespace) -> None:
-    from app.ai_speech import _extract_pcm_16k, _load_whisper, unload_whisper
+    from cli.whisper_asr import extract_pcm_16k, load_whisper_model, release_whisper, transcribe_array
 
     work_dir = Path(args.work_dir).resolve()
-    manifest = json.loads((work_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest = json.loads((work_dir / "manifest.json").read_text(encoding="utf-8-sig"))
     clips: List[Dict[str, Any]] = manifest["clips"]
 
     tr_json_path = work_dir / "transcripts.json"
     existing: Dict[str, List[Dict[str, Any]]] = (
-        json.loads(tr_json_path.read_text(encoding="utf-8")) if tr_json_path.is_file() else {}
+        json.loads(tr_json_path.read_text(encoding="utf-8-sig")) if tr_json_path.is_file() else {}
     )
     filter_set = set(x.strip() for x in args.clips.split(",") if x.strip()) if args.clips else None
     todo = [
@@ -735,37 +735,21 @@ def cmd_transcribe(args: argparse.Namespace) -> None:
     ]
 
     if todo:
-        model = _load_whisper(args.model)
+        model, device_used = load_whisper_model(args.model)
+        print(f"[transcribe] Faster-Whisper ({args.model}) loaded on {device_used}", flush=True)
         try:
             for idx, c in enumerate(todo, start=1):
                 cid = c["clip_id"]
-                audio_np = _extract_pcm_16k(c["file_path"])
+                audio_np = extract_pcm_16k(c["file_path"])
                 if audio_np is None or audio_np.size < 800:
                     existing[cid] = []
                     continue
-                kwargs: Dict[str, Any] = {
-                    "beam_size": 5,
-                    "vad_filter": True,
-                    "vad_parameters": {"min_silence_duration_ms": 400},
-                    "word_timestamps": True,
-                }
-                if args.language and args.language != "auto":
-                    kwargs["language"] = args.language
-                segs, _info = model.transcribe(audio_np, **kwargs)
-                items = [
-                    {
-                        "start": round(float(s.start), 2),
-                        "end": round(float(s.end), 2),
-                        "text": (s.text or "").strip(),
-                    }
-                    for s in segs
-                    if (s.text or "").strip()
-                ]
+                items = transcribe_array(model, audio_np, language=args.language)
                 existing[cid] = items
                 print(f"  [{idx}/{len(todo)}] {cid} {c['file_name']} -> {len(items)} 句", flush=True)
                 tr_json_path.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
         finally:
-            unload_whisper()
+            release_whisper(model)
 
     # Write clean human/agent-readable transcripts.md
     md = ["# 语音逐字稿汇总", ""]

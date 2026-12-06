@@ -7,6 +7,7 @@ models/
 bin/*.exe
 bin/*.dll
 bin/llama/
+bin/cuda_cudnn/
 
 # Local SQLite database, generated thumbnails, sprites, proxies, exports & synthetic test media
 data/

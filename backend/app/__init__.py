@@ -1,1 +1,0 @@
-"""LogCut Studio backend package."""
