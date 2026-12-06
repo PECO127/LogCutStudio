@@ -48,16 +48,16 @@ $env:TMP = "$ROOT\cache\tmp"; $env:TEMP = "$ROOT\cache\tmp"
 - 自动跳过代理/缓存目录，解析 Sony `M01.XML`（`CaptureGammaEquation`、`LensModel`、`OK/NG` 标记）、帧率、时间码、10-bit 与音频声道数。
 - 生成 `<工作目录>\manifest.json` 和 `<工作目录>\summary.md`（标出 `A/B/C/REJECT`、清晰度/稳定性评分与可用区间）。
 
-### Step 2：本地多模态大模型写中文镜头台账（零额度）
+### Step 2：多模态大模型批量写中文镜头台账（两种后端按需选）
 ```powershell
-# 默认本地 Qwen3-VL-4B (Q4_K_M, ~3.4GB 显存，RTX 5060 8G / RTX 5080 16G 均可直接跑，跑完自动释放显存)
-& $PY -s $CLI log-shots "<工作目录>" --skip-reject
+# 方案 A（非保密素材 + 本机运行了 DeepSeek Harness wb-proxy 时优先推荐：0 显存占用，3 并发 × 6 条/批，约 3-4 条/秒）
+# 注意：2x2 拼图保持 --detail auto（不要用 low，否则单格被压到 256px 细节变糊）
+& $PY -s $CLI log-shots "<工作目录>" --skip-reject --backend api --api-base "http://127.0.0.1:8788/v1" --api-key "$env:LOGCUT_API_KEY" --model "deepseek-v4.1-flash" --batch-size 6 --concurrency 3 --detail auto
+
+# 方案 B（保密商业素材 / 离线 / 无 wb-proxy 时：本地 Qwen3-VL-4B, ~3.4GB 显存，5060/5080 通用，跑完自动释放显存）
+& $PY -s $CLI log-shots "<工作目录>" --skip-reject --backend local
 ```
-- 若用户希望改用云端 OpenAI 兼容视觉 API（如 DashScope `qwen-vl-plus` / 硅基流动，仅限非保密素材）：
-  ```powershell
-  & $PY -s $CLI log-shots "<工作目录>" --backend api --api-base "<URL>" --api-key "<KEY>" --model "<MODEL>"
-  ```
-- 支持断点续跑（每处理完一条即保存）。完成后读取 `<工作目录>\shot_log.md`。
+- `127.0.0.1` 自动绕过系统代理；支持 429 自动重试、批量缺项单条回退以及断点续跑。完成后读取 `<工作目录>\shot_log.md`。
 
 ### Step 3：口播/采访语音转文字（可选，有对白时必跑）
 ```powershell

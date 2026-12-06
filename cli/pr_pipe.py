@@ -471,14 +471,15 @@ def cmd_scan(args: argparse.Namespace) -> None:
 # ---------------------------- 2. LOCAL VLM (Qwen3-VL-4B) OR CLOUD API SHOT LOG ----------------------------
 
 SHOT_LOG_SYSTEM_PROMPT = (
-    "你是专业影视剪辑助理。下面这张2x2拼图是同一条视频素材按时间顺序抽取的4个画面（左上→右上→左下→右下，带时间戳 t=MM:SS）。"
+    "你是专业影视剪辑助理。每张2x2拼图是同一条视频素材按时间顺序抽取的4个画面（左上→右上→左下→右下，带时间戳 t=MM:SS）。"
     "注意：原片可能是低对比度灰片（Log），不要评价色彩是否平淡，专注描述画面内容本身。\n"
-    "请严格输出合法 JSON（不要 markdown 代码块），包含以下字段：\n"
-    '{"shot_scale":"特写/近景/中景/全景/航拍之一",'
+    "单条模式请输出单个 JSON 对象；多条批量模式请严格输出 JSON 数组，每条元素必须带对应的 clip_id 字段：\n"
+    '{"clip_id":"c0001","shot_scale":"特写/近景/中景/全景/航拍之一",'
     '"camera_motion":"固定/缓推/缓拉/摇镜/跟随/手持明显晃动之一",'
     '"subject":"画面核心主体与正在发生的具体动作变化（25-50字，尽量具体）",'
     '"setting":"场景地点、室内外、时段与光线特征（15-30字）",'
-    '"mood":"画面氛围与适合用途（如开场空镜/过场/情绪特写/采访，10-20字）"}'
+    '"mood":"画面氛围与适合用途（如开场空镜/过场/情绪特写/采访，10-20字）"}\n'
+    "不要输出 markdown 代码块或多余解释。"
 )
 
 
@@ -506,52 +507,137 @@ def _wait_llama_ready(base_url: str, timeout_sec: int = 90) -> None:
     raise RuntimeError(f"llama-server failed to become ready within {timeout_sec}s at {base_url}")
 
 
-def _call_openai_vision(
+def _is_localhost_url(url: str) -> bool:
+    low = (url or "").lower()
+    return "://127.0.0.1" in low or "://localhost" in low or "://[::1]" in low
+
+
+def _clean_json_text(raw: str) -> str:
+    s = re.sub(r"<think>.*?</think>", "", raw.strip(), flags=re.S).strip()
+    s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s, flags=re.S).strip()
+    return s
+
+
+def _post_openai_chat(
     api_base: str,
     api_key: str,
-    model_name: str,
-    image_path: Path,
-    clip_hint: str,
-    bypass_proxy: bool = False,
-) -> Dict[str, Any]:
-    b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
-    payload = {
-        "model": model_name,
-        "temperature": 0.15,
-        "max_tokens": 280,
-        "messages": [
-            {"role": "system", "content": SHOT_LOG_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": f"素材信息：{clip_hint}。请输出严格 JSON："},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                ],
-            },
-        ],
-    }
+    payload: Dict[str, Any],
+    *,
+    bypass_proxy: bool,
+    max_retries: int = 3,
+) -> str:
     url = api_base.rstrip("/") + "/chat/completions"
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    body = json.dumps(payload).encode("utf-8")
     opener = _NO_PROXY_OPENER if bypass_proxy else urllib.request.build_opener()
-    with opener.open(req, timeout=120) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    content = data["choices"][0]["message"]["content"].strip()
-    # Strip <think>...</think> or ```json fences if any
-    content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
-    content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.S).strip()
+
+    last_err: Optional[Exception] = None
+    for attempt in range(max_retries):
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with opener.open(req, timeout=120) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return data["choices"][0]["message"]["content"].strip()
+        except urllib.error.HTTPError as exc:
+            last_err = exc
+            if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < max_retries:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise
+        except Exception as exc:
+            last_err = exc
+            if attempt + 1 < max_retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise
+    assert last_err is not None
+    raise last_err
+
+
+def _call_openai_vision_batch(
+    api_base: str,
+    api_key: str,
+    model_name: str,
+    items: List[Tuple[str, Path, str]],
+    *,
+    detail: str = "auto",
+    bypass_proxy: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    """Send 1..N clip 2x2 filmstrips in a single OpenAI-compatible multimodal request."""
+    if not items:
+        return {}
+
+    content_parts: List[Dict[str, Any]] = []
+    if len(items) == 1:
+        cid, img_p, hint = items[0]
+        b64 = base64.b64encode(img_p.read_bytes()).decode("ascii")
+        content_parts.append({"type": "text", "text": f"素材 {cid}（{hint}）。请输出单个严格 JSON 对象："})
+        img_obj: Dict[str, Any] = {"url": f"data:image/jpeg;base64,{b64}"}
+        if detail in ("auto", "low", "high"):
+            img_obj["detail"] = detail
+        content_parts.append({"type": "image_url", "image_url": img_obj})
+    else:
+        content_parts.append(
+            {
+                "type": "text",
+                "text": f"以下共有 {len(items)} 条素材的 2x2 时间戳拼图，请严格按顺序输出包含 {len(items)} 个元素的 JSON 数组，每个元素必须包含准确的 clip_id：",
+            }
+        )
+        for cid, img_p, hint in items:
+            b64 = base64.b64encode(img_p.read_bytes()).decode("ascii")
+            content_parts.append({"type": "text", "text": f"【clip_id={cid}】{hint}"})
+            img_obj = {"url": f"data:image/jpeg;base64,{b64}"}
+            if detail in ("auto", "low", "high"):
+                img_obj["detail"] = detail
+            content_parts.append({"type": "image_url", "image_url": img_obj})
+
+    payload = {
+        "model": model_name,
+        "temperature": 0.15,
+        "max_tokens": min(4096, 260 * len(items) + 120),
+        "messages": [
+            {"role": "system", "content": SHOT_LOG_SYSTEM_PROMPT},
+            {"role": "user", "content": content_parts},
+        ],
+    }
+    raw = _post_openai_chat(api_base, api_key, payload, bypass_proxy=bypass_proxy)
+    cleaned = _clean_json_text(raw)
+
+    parsed: Any = None
     try:
-        return json.loads(content)
+        parsed = json.loads(cleaned)
     except Exception:
-        m = re.search(r"\{.*\}", content, flags=re.S)
+        m = re.search(r"(\[.*\]|\{.*\})", cleaned, flags=re.S)
         if m:
             try:
-                return json.loads(m.group(0))
+                parsed = json.loads(m.group(1))
             except Exception:
-                pass
-        return {"shot_scale": "", "camera_motion": "", "subject": content[:120], "setting": "", "mood": ""}
+                parsed = None
+
+    results: Dict[str, Dict[str, Any]] = {}
+    if len(items) == 1:
+        cid = items[0][0]
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+            results[cid] = parsed[0]
+        elif isinstance(parsed, dict):
+            results[cid] = parsed
+        else:
+            results[cid] = {"shot_scale": "", "camera_motion": "", "subject": cleaned[:120], "setting": "", "mood": ""}
+        return results
+
+    if isinstance(parsed, list):
+        valid_ids = {cid for cid, _, _ in items}
+        for idx, entry in enumerate(parsed):
+            if not isinstance(entry, dict):
+                continue
+            eid = str(entry.get("clip_id") or "").strip()
+            if eid in valid_ids:
+                results[eid] = entry
+            elif idx < len(items):
+                results[items[idx][0]] = entry
+    return results
 
 
 def _write_shot_log_markdown(work_dir: Path, clips: List[Dict[str, Any]], logs: Dict[str, Dict[str, Any]]) -> None:
@@ -655,51 +741,96 @@ def cmd_log_shots(args: argparse.Namespace) -> None:
         )
     else:
         api_base = args.api_base
-        api_key = args.api_key or os.environ.get("OPENAI_API_KEY", "")
-        model_name = args.model or "qwen-vl-plus"
+        api_key = args.api_key or os.environ.get("LOGCUT_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
+        model_name = args.model or "deepseek-v4.1-flash"
         if not api_base:
-            raise ValueError("使用 --backend api 时必须提供 --api-base")
+            raise ValueError("使用 --backend api 时必须提供 --api-base（如 http://127.0.0.1:8788/v1）")
+
+    bypass_proxy = (args.backend == "local") or _is_localhost_url(api_base)
+    batch_size = max(1, int(args.batch_size)) if args.backend == "api" else 1
+    concurrency = max(1, min(6, int(args.concurrency))) if args.backend == "api" else 1
+    detail = args.detail
 
     frames_dir = work_dir / "frames"
+    # Pre-ensure filmstrips exist for all todo clips
+    prepared: List[Tuple[Dict[str, Any], Path, str]] = []
+    for c in todo:
+        cid = c["clip_id"]
+        strip_p = Path((c.get("qc") or {}).get("filmstrip_path") or "")
+        if not strip_p.is_file():
+            dur = float(c.get("duration") or 1.0)
+            ts_list = list(np.linspace(min(0.3, dur * 0.1), max(0.3, dur * 0.9), 4))
+            ext = _extract_exact_frames(c["file_path"], ts_list, target_w=448)
+            tiles = [_draw_label(_auto_contrast_stretch(fr), f"t={_fmt_ts(t)}") for t, fr in ext]
+            strip_p = _write_jpeg(_make_grid_image(tiles, cols=2, tile_w=448), frames_dir / f"{cid}_strip.jpg", quality=82)
+        hint = f"{c['file_name']}, 时长{c['duration']:.1f}秒, {c['width']}x{c['height']} {c['fps_float']:.0f}fps"
+        prepared.append((c, strip_p, hint))
+
+    batches = [prepared[i : i + batch_size] for i in range(0, len(prepared), batch_size)]
     t0 = time.perf_counter()
+    done_cnt = 0
+
+    def _run_batch(batch: List[Tuple[Dict[str, Any], Path, str]]) -> Dict[str, Dict[str, Any]]:
+        req_items = [(c["clip_id"], sp, h) for c, sp, h in batch]
+        out_map = _call_openai_vision_batch(
+            api_base, api_key, model_name, req_items, detail=detail, bypass_proxy=bypass_proxy
+        )
+        # Fallback to single-clip retry for any item missed in batch JSON
+        for c, sp, h in batch:
+            cid = c["clip_id"]
+            if cid not in out_map:
+                single = _call_openai_vision_batch(
+                    api_base, api_key, model_name, [(cid, sp, h)], detail=detail, bypass_proxy=bypass_proxy
+                )
+                out_map.update(single)
+        return out_map
+
     try:
         if args.backend == "local":
             _wait_llama_ready(f"http://127.0.0.1:{port}", timeout_sec=90)
             print("[log-shots] Local Qwen3-VL CUDA server ready!", flush=True)
+        else:
+            print(
+                f"[log-shots] Using API {api_base} (model={model_name}, batch={batch_size}, concurrency={concurrency}, detail={detail})...",
+                flush=True,
+            )
 
-        for idx, c in enumerate(todo, start=1):
-            cid = c["clip_id"]
-            strip_p = Path((c.get("qc") or {}).get("filmstrip_path") or "")
-            if not strip_p.is_file():
-                # Generate 2x2 auto-contrast filmstrip on demand if scan skipped QC
-                dur = float(c.get("duration") or 1.0)
-                ts_list = list(np.linspace(min(0.3, dur * 0.1), max(0.3, dur * 0.9), 4))
-                ext = _extract_exact_frames(c["file_path"], ts_list, target_w=448)
-                tiles = [_draw_label(_auto_contrast_stretch(fr), f"t={_fmt_ts(t)}") for t, fr in ext]
-                strip_p = _write_jpeg(_make_grid_image(tiles, cols=2, tile_w=448), frames_dir / f"{cid}_strip.jpg", quality=82)
-
-            hint = f"{c['file_name']}, 时长{c['duration']:.1f}秒, {c['width']}x{c['height']} {c['fps_float']:.0f}fps"
-            try:
-                res = _call_openai_vision(
-                    api_base,
-                    api_key,
-                    model_name,
-                    strip_p,
-                    hint,
-                    bypass_proxy=(args.backend == "local"),
-                )
-                existing_logs[cid] = res
-                print(
-                    f"  [{idx}/{len(todo)}] {cid} {c['file_name']} -> "
-                    f"[{res.get('shot_scale', '')}/{res.get('camera_motion', '')}] {res.get('subject', '')[:45]}",
-                    flush=True,
-                )
-            except Exception as exc:
-                print(f"  [{idx}/{len(todo)}] {cid} {c['file_name']} ERROR: {exc}", flush=True)
-
-            # Checkpoint after every clip so interruption never loses progress
-            log_json_path.write_text(json.dumps(existing_logs, ensure_ascii=False, indent=2), encoding="utf-8")
-            _write_shot_log_markdown(work_dir, clips, existing_logs)
+        clip_name_map = {c["clip_id"]: c["file_name"] for c in todo}
+        if concurrency == 1:
+            for batch in batches:
+                try:
+                    batch_res = _run_batch(batch)
+                    for cid, res in batch_res.items():
+                        existing_logs[cid] = res
+                        done_cnt += 1
+                        print(
+                            f"  [{done_cnt}/{len(todo)}] {cid} {clip_name_map.get(cid, '')} -> "
+                            f"[{res.get('shot_scale', '')}/{res.get('camera_motion', '')}] {res.get('subject', '')[:45]}",
+                            flush=True,
+                        )
+                except Exception as exc:
+                    print(f"  [batch ERROR] {[c['clip_id'] for c, _, _ in batch]}: {exc}", flush=True)
+                log_json_path.write_text(json.dumps(existing_logs, ensure_ascii=False, indent=2), encoding="utf-8")
+                _write_shot_log_markdown(work_dir, clips, existing_logs)
+        else:
+            with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                futs = {pool.submit(_run_batch, b): b for b in batches}
+                for fut in as_completed(futs):
+                    b = futs[fut]
+                    try:
+                        batch_res = fut.result()
+                        for cid, res in batch_res.items():
+                            existing_logs[cid] = res
+                            done_cnt += 1
+                            print(
+                                f"  [{done_cnt}/{len(todo)}] {cid} {clip_name_map.get(cid, '')} -> "
+                                f"[{res.get('shot_scale', '')}/{res.get('camera_motion', '')}] {res.get('subject', '')[:45]}",
+                                flush=True,
+                            )
+                    except Exception as exc:
+                        print(f"  [batch ERROR] {[c['clip_id'] for c, _, _ in b]}: {exc}", flush=True)
+                    log_json_path.write_text(json.dumps(existing_logs, ensure_ascii=False, indent=2), encoding="utf-8")
+                    _write_shot_log_markdown(work_dir, clips, existing_logs)
     finally:
         if server_proc is not None:
             server_proc.terminate()
@@ -709,7 +840,7 @@ def cmd_log_shots(args: argparse.Namespace) -> None:
                 server_proc.kill()
             print("[log-shots] Local Qwen3-VL server stopped (VRAM released).", flush=True)
 
-    print(f"[log-shots] Completed {len(todo)} clips in {time.perf_counter()-t0:.1f}s -> {work_dir / 'shot_log.md'}", flush=True)
+    print(f"[log-shots] Completed {done_cnt}/{len(todo)} clips in {time.perf_counter()-t0:.1f}s -> {work_dir / 'shot_log.md'}", flush=True)
 
 
 # ---------------------------- 3. FASTER-WHISPER TRANSCRIPTION ----------------------------
@@ -1262,7 +1393,10 @@ def main() -> None:
     p_log.add_argument("--port", type=int, default=0, help="0 = auto-pick guaranteed free local port")
     p_log.add_argument("--api-base", default="")
     p_log.add_argument("--api-key", default="")
-    p_log.add_argument("--model", default="qwen-vl-plus")
+    p_log.add_argument("--model", default="deepseek-v4.1-flash")
+    p_log.add_argument("--batch-size", type=int, default=6, help="Clips per API request when --backend api (recommended 6-8)")
+    p_log.add_argument("--concurrency", type=int, default=3, help="Concurrent API workers when --backend api")
+    p_log.add_argument("--detail", choices=["auto", "high", "low"], default="auto", help="Vision image detail (keep auto/high for 2x2 filmstrips)")
     p_log.add_argument("--clips", default="", help="Comma-separated clip_ids or filenames")
     p_log.add_argument("--skip-reject", action="store_true")
     p_log.add_argument("--force", action="store_true")
