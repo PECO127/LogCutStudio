@@ -40,6 +40,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from cli.media_probe import FFMPEG_EXE, configure_local_env, scan_folders_parallel
+from cli.multicam_sync import (
+    analyze_audio_profile,
+    export_compact_mp3,
+    snap_range_to_silence,
+    sync_multicam_clips,
+)
 from cli.premiere_xml import (
     add_rate as _add_rate,
     format_srt as _format_srt,
@@ -425,18 +431,34 @@ def cmd_scan(args: argparse.Namespace) -> None:
     for idx, item in enumerate(probed, start=1):
         item["clip_id"] = f"c{idx:04d}"
 
-    if not args.skip_qc and probed:
+    def _scan_one(c: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        qc_res = {} if args.skip_qc else _qc_clip_fast(c, frames_dir)
+        ap_res = analyze_audio_profile(c["file_path"]) if int(c.get("audio_channels") or 0) > 0 else {
+            "has_audio": False, "has_clear_voice": False, "speech_ratio": 0.0,
+            "voice_band_ratio": 0.0, "snr_db": 0.0, "speech_segments": [],
+        }
+        return qc_res, ap_res
+
+    if probed:
         done = 0
         with ThreadPoolExecutor(max_workers=max(1, min(6, args.workers))) as pool:
-            futs = {pool.submit(_qc_clip_fast, c, frames_dir): c for c in probed}
+            futs = {pool.submit(_scan_one, c): c for c in probed}
             for fut in as_completed(futs):
                 c = futs[fut]
                 done += 1
                 try:
-                    c["qc"] = fut.result()
+                    qc_res, ap_res = fut.result()
+                    if qc_res:
+                        c["qc"] = qc_res
+                    c["audio_profile"] = ap_res
+                    c["role"] = "dialogue" if ap_res.get("has_clear_voice") else "broll"
                 except Exception as exc:
                     c["qc"] = {"tier": "C", "issues": [str(exc)], "usable_ranges": [], "junk_ranges": [], "filmstrip_path": ""}
-                print(f"  [{done}/{len(probed)}] {c['file_name']} -> {c['qc']['tier']} {c['qc'].get('issues', [])}", flush=True)
+                    c["audio_profile"] = {"has_audio": False, "has_clear_voice": False, "speech_segments": []}
+                    c["role"] = "broll"
+                role_cn = "人声/同期" if c["role"] == "dialogue" else "画面B-roll"
+                tier_s = (c.get("qc") or {}).get("tier", "-")
+                print(f"  [{done}/{len(probed)}] {c['file_name']} -> {tier_s} [{role_cn}] {(c.get('qc') or {}).get('issues', [])}", flush=True)
 
     manifest = {
         "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -452,20 +474,133 @@ def cmd_scan(args: argparse.Namespace) -> None:
     md_lines = [
         f"# 素材扫描与质检汇总 ({len(probed)} 条 · {_fmt_size(manifest['total_size_bytes'])} · {_fmt_ts(manifest['total_duration_sec'])})",
         "",
-        "| ID | 文件名 | 分辨率/帧率/位深 | 时长 | 评级 | 清晰/稳定 | 问题 | 可用区间 | 机位/卡 |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| ID | 文件名 | 初判类型 | 分辨率/帧率/位深 | 时长 | 评级 | 清晰/稳定 | 问题 | 可用区间 | 机位/卡 |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for c in probed:
         qc = c.get("qc") or {}
+        ap = c.get("audio_profile") or {}
+        role_lbl = f"人声({ap.get('snr_db', 0):.0f}dB)" if ap.get("has_clear_voice") else "纯画面"
         usable = ", ".join(f"{a:.1f}-{b:.1f}s" for a, b in (qc.get("usable_ranges") or [])) or "-"
         issues = "、".join(qc.get("issues") or []) or "-"
         md_lines.append(
-            f"| {c['clip_id']} | {c['file_name']} | {c['width']}x{c['height']} {c['fps_float']:.2f}p {c['bit_depth']}b | "
+            f"| {c['clip_id']} | {c['file_name']} | {role_lbl} | {c['width']}x{c['height']} {c['fps_float']:.2f}p {c['bit_depth']}b | "
             f"{c['duration']:.1f}s | {qc.get('tier', '-')} | {qc.get('sharpness', '-')}/{qc.get('stability', '-')} | "
             f"{issues} | {usable} | {c.get('camera_model') or c.get('card_name') or '-'} |"
         )
     (out_dir / "summary.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     print(f"[scan] Done in {time.perf_counter()-t0:.1f}s -> {out_dir / 'manifest.json'} & summary.md", flush=True)
+
+
+# ---------------------------- 1B. MULTI-CAM WAVEFORM SYNC & AUDIO PREP ----------------------------
+
+def cmd_sync_multicam(args: argparse.Namespace) -> None:
+    """Group A/B multi-cam clips & external recorders via GCC-PHAT waveform cross-correlation."""
+    work_dir = Path(args.work_dir).resolve()
+    manifest_path = work_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    clips: List[Dict[str, Any]] = manifest["clips"]
+    by_id = {c["clip_id"]: c for c in clips}
+
+    t0 = time.perf_counter()
+    res = sync_multicam_clips(
+        clips,
+        max_sync_window_sec=float(args.window_sec),
+        min_zscore=float(args.min_zscore),
+    )
+
+    # Persist role & exact sync offsets back into manifest.json
+    for c in clips:
+        c["sync_group_id"] = ""
+        c["offset_from_master_sec"] = 0.0
+        c["role"] = "broll"
+
+    for grp in res["sync_groups"]:
+        gid = grp["group_id"]
+        for m in grp["members"]:
+            c = by_id[m["clip_id"]]
+            c["sync_group_id"] = gid
+            c["offset_from_master_sec"] = m["offset_from_master_sec"]
+            c["role"] = "sync_master" if m["is_master_audio"] else "sync_bcam"
+    for pid in res["pickups"]:
+        by_id[pid]["role"] = "pickup"
+
+    manifest["multicam_sync"] = res
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    (work_dir / "multicam_sync.json").write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    md = [
+        f"# 多机位波形同步与三类分组报告（耗时 {time.perf_counter()-t0:.1f}s）",
+        "",
+        f"- **多机位同步组 (A/B 机位对齐)**：{len(res['sync_groups'])} 组",
+        f"- **单机补录/独立同期 (Pickups)**：{len(res['pickups'])} 条",
+        f"- **纯画面 B-roll**：{len(res['broll'])} 条",
+        "",
+    ]
+    if res["sync_groups"]:
+        md.append("## 一、多机位同步组（精听主音轨即可，进 PR 自动按毫秒偏移叠 V2）")
+        for g in res["sync_groups"]:
+            md.append(f"### {g['group_id']}（主音轨：`{g['master_clip_id']} {g['master_file_name']}`）")
+            for m in g["members"]:
+                tag = "**[主音轨 A机]**" if m["is_master_audio"] else f"[同步机位 偏移={m['offset_from_master_sec']:+.3f}s, z={m['sync_zscore']}]"
+                md.append(f"- `{m['clip_id']}` `{m['file_name']}` ({m['duration']:.1f}s, SNR={m['snr_db']}dB) {tag}")
+            md.append("")
+    if res["pickups"]:
+        md.append("## 二、单机补录 / 独立同期（口播或画外同期声）")
+        for cid in res["pickups"]:
+            c = by_id[cid]
+            segs = (c.get("audio_profile") or {}).get("speech_segments") or []
+            seg_s = ", ".join(f"{a:.1f}-{b:.1f}s" for a, b in segs[:8])
+            md.append(f"- `{cid}` `{c['file_name']}` ({c['duration']:.1f}s) · 人声段：{seg_s}")
+        md.append("")
+    if res["broll"]:
+        md.append("## 三、纯画面 B-roll（交给 DeepSeek 写详细画面台账）")
+        md.append(", ".join(f"`{cid}` {by_id[cid]['file_name']}" for cid in res["broll"]))
+        md.append("")
+
+    (work_dir / "multicam_sync.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    print(
+        f"[sync-multicam] Done in {time.perf_counter()-t0:.1f}s: "
+        f"{len(res['sync_groups'])} sync group(s), {len(res['pickups'])} pickup(s), {len(res['broll'])} B-roll -> multicam_sync.md",
+        flush=True,
+    )
+
+
+def cmd_prep_audio(args: argparse.Namespace) -> None:
+    """Extract 1:1 exact-duration 32kbps mono MP3s ONLY for SyncGroup masters & single-cam pickups."""
+    work_dir = Path(args.work_dir).resolve()
+    manifest = json.loads((work_dir / "manifest.json").read_text(encoding="utf-8-sig"))
+    clips: List[Dict[str, Any]] = manifest["clips"]
+
+    audio_dir = work_dir / "audio_review"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+
+    filter_set = set(x.strip() for x in args.clips.split(",") if x.strip()) if args.clips else None
+    targets = []
+    for c in clips:
+        if filter_set:
+            if c["clip_id"] in filter_set or c["file_name"] in filter_set:
+                targets.append(c)
+        else:
+            if c.get("role") in ("sync_master", "pickup", "dialogue"):
+                targets.append(c)
+
+    md = ["# 待听审同期音频清单（严格 1:1 原片时长，无裁剪，零时间轴偏移）", ""]
+    extracted = []
+    for c in targets:
+        cid = c["clip_id"]
+        out_mp3 = audio_dir / f"{cid}_{Path(c['file_name']).stem}.mp3"
+        export_compact_mp3(c["file_path"], out_mp3, bitrate=args.bitrate)
+        extracted.append(str(out_mp3))
+        segs = (c.get("audio_profile") or {}).get("speech_segments") or []
+        seg_s = ", ".join(f"{a:.2f}-{b:.2f}s" for a, b in segs)
+        grp = f" [{c.get('sync_group_id')}]" if c.get("sync_group_id") else ""
+        md.append(f"- **`{cid}` `{c['file_name']}`**{grp} ({c['duration']:.1f}s) → `{out_mp3}`")
+        if seg_s:
+            md.append(f"  - 精确静音边界语音段：{seg_s}")
+
+    (audio_dir / "index.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    print(json.dumps({"mp3_files": extracted, "index": str(audio_dir / "index.md")}, ensure_ascii=False), flush=True)
 
 
 # ---------------------------- 2. LOCAL VLM (Qwen3-VL-4B) OR CLOUD API SHOT LOG ----------------------------
@@ -644,7 +779,7 @@ def _write_shot_log_markdown(work_dir: Path, clips: List[Dict[str, Any]], logs: 
     lines = [
         f"# 镜头内容台账（共 {len(logs)} / {len(clips)} 条）",
         "",
-        "说明：本表由本地多模态模型自动生成，供剪辑选片与 AI 对话快速定位候选镜头，随后可用 `contact-sheet` 抽取候选拼图精看确认。",
+        "说明：本表由多模态视觉模型自动生成，供剪辑选片与 AI 对话快速定位候选镜头，随后可用 `contact-sheet` 抽取候选拼图精看确认。",
         "",
     ]
     for c in clips:
@@ -670,12 +805,12 @@ def cmd_log_shots(args: argparse.Namespace) -> None:
     manifest_path = work_dir / "manifest.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"找不到 {manifest_path}，请先运行 scan")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     clips: List[Dict[str, Any]] = manifest["clips"]
 
     log_json_path = work_dir / "shot_log.json"
     existing_logs: Dict[str, Dict[str, Any]] = (
-        json.loads(log_json_path.read_text(encoding="utf-8")) if log_json_path.is_file() else {}
+        json.loads(log_json_path.read_text(encoding="utf-8-sig")) if log_json_path.is_file() else {}
     )
 
     filter_set = set(x.strip() for x in args.clips.split(",") if x.strip()) if args.clips else None
@@ -687,6 +822,8 @@ def cmd_log_shots(args: argparse.Namespace) -> None:
         if not args.force and cid in existing_logs:
             continue
         if args.skip_reject and (c.get("qc") or {}).get("tier") == "REJECT":
+            continue
+        if args.only_broll and c.get("role") in ("sync_master", "sync_bcam", "pickup", "dialogue"):
             continue
         todo.append(c)
 
@@ -902,7 +1039,7 @@ def cmd_transcribe(args: argparse.Namespace) -> None:
 def cmd_contact_sheet(args: argparse.Namespace) -> None:
     """Build crisp timestamped Contact Sheet JPEGs for Stage-2 agent visual inspection (no LUT needed)."""
     work_dir = Path(args.work_dir).resolve()
-    manifest = json.loads((work_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest = json.loads((work_dir / "manifest.json").read_text(encoding="utf-8-sig"))
     clips: List[Dict[str, Any]] = manifest["clips"]
     by_key = {}
     for c in clips:
@@ -1017,7 +1154,7 @@ def _build_file_el_from_dict(clip: Dict[str, Any], file_id: str, declared: set[s
 def cmd_build_xml(args: argparse.Namespace) -> None:
     """Build Premiere Pro 2026 FCP7 XMEML v5 (+ optional SRT) from an editorial cut_plan.json."""
     work_dir = Path(args.work_dir).resolve()
-    manifest = json.loads((work_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest = json.loads((work_dir / "manifest.json").read_text(encoding="utf-8-sig"))
     clips: List[Dict[str, Any]] = manifest["clips"]
     by_key: Dict[str, Dict[str, Any]] = {}
     for c in clips:
@@ -1078,11 +1215,78 @@ def cmd_build_xml(args: argparse.Namespace) -> None:
             _sub(vci, "out", df)
             vci.append(_build_file_el_from_dict(c, fid, declared))
 
-    # Multi-track Sequence: V1 (main spine), V2 (B-roll overlay), V3 (disabled alt/backup)
+    # Multi-track Sequence: V1 (main spine), V2 (synced B-Cam / B-roll overlay), V3 (disabled alt/backup)
     tracks_cfg = plan.get("tracks") or {}
-    v1_items = tracks_cfg.get("V1") or []
-    v2_items = tracks_cfg.get("V2") or []
-    v3_items = tracks_cfg.get("V3_disabled") or tracks_cfg.get("V3") or []
+    v1_items = list(tracks_cfg.get("V1") or [])
+    v2_items = list(tracks_cfg.get("V2") or [])
+    v3_items = list(tracks_cfg.get("V3_disabled") or tracks_cfg.get("V3") or [])
+
+    # Build SyncGroup lookup so V1 master clips can auto-place millisecond-aligned B-Cam onto V2!
+    sync_groups_by_master: Dict[str, List[Dict[str, Any]]] = {}
+    for g in (manifest.get("multicam_sync") or {}).get("sync_groups") or []:
+        mid = g["master_clip_id"]
+        bcams = [m for m in g["members"] if not m["is_master_audio"]]
+        if bcams:
+            sync_groups_by_master[mid] = bcams
+
+    auto_snap_all = bool(getattr(args, "auto_snap_silence", False) or plan.get("auto_snap_silence"))
+    auto_bcam_all = bool(getattr(args, "auto_place_bcam", False) or plan.get("auto_place_bcam"))
+
+    # Pre-resolve Snap-to-Silence + frame-exact synchronized B-Cam placements on V2
+    resolved_v1: List[Dict[str, Any]] = []
+    auto_v2: List[Dict[str, Any]] = []
+    v1_cursor_f = 0
+    for spec in v1_items:
+        item = dict(spec)
+        c = by_key.get(item.get("clip", ""))
+        if not c:
+            continue
+        dur = float(c.get("duration") or 0.0)
+        in_s = max(0.0, float(item.get("in", 0.0)))
+        out_s = min(dur, float(item.get("out", dur)))
+        if item.get("snap_to_silence", auto_snap_all):
+            sp_segs = (c.get("audio_profile") or {}).get("speech_segments") or []
+            if sp_segs:
+                in_s, out_s = snap_range_to_silence(in_s, out_s, sp_segs, dur)
+        item["in"] = in_s
+        item["out"] = out_s
+        in_f = _sec_to_frames(in_s, seq_fps)
+        out_f = _sec_to_frames(out_s, seq_fps)
+        seg_len_f = out_f - in_f
+        if seg_len_f < 2:
+            continue
+        start_f = _sec_to_frames(float(item["timeline_at"]), seq_fps) if "timeline_at" in item else v1_cursor_f
+        t_start = start_f / seq_fps
+        v1_cursor_f = max(v1_cursor_f, start_f + seg_len_f)
+        resolved_v1.append(item)
+
+        if item.get("sync_bcam", auto_bcam_all) and c["clip_id"] in sync_groups_by_master:
+            b_member = sync_groups_by_master[c["clip_id"]][0]
+            bc = by_key.get(b_member["clip_id"])
+            if bc:
+                off = float(b_member["offset_from_master_sec"])
+                # master_time = b_time + off  =>  b_time = master_time - off
+                b_in_raw = in_s - off
+                b_out_raw = out_s - off
+                b_dur = float(bc.get("duration") or 0.0)
+                b_in = max(0.0, b_in_raw)
+                b_out = min(b_dur, b_out_raw)
+                if b_out - b_in >= 0.15:
+                    # Shift timeline_at forward if B-Cam started slightly after V1's in_s
+                    b_tl = t_start + max(0.0, b_in - b_in_raw)
+                    auto_v2.append(
+                        {
+                            "clip": bc["clip_id"],
+                            "in": round(b_in, 4),
+                            "out": round(b_out, 4),
+                            "timeline_at": round(b_tl, 4),
+                            "label": f"B机同步 {bc['file_name']}",
+                            "include_audio": False,
+                        }
+                    )
+
+    v1_items = resolved_v1
+    v2_items = auto_v2 + v2_items
 
     seq_el = _sub(proj_children, "sequence", {"id": "sequence-1"})
     _sub(seq_el, "name", seq_name)
@@ -1239,7 +1443,7 @@ def cmd_build_xml(args: argparse.Namespace) -> None:
 
 def cmd_proxy(args: argparse.Namespace) -> None:
     work_dir = Path(args.work_dir).resolve()
-    manifest = json.loads((work_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest = json.loads((work_dir / "manifest.json").read_text(encoding="utf-8-sig"))
     clips: List[Dict[str, Any]] = manifest["clips"]
     if args.only_usable:
         clips = [c for c in clips if (c.get("qc") or {}).get("tier") != "REJECT"]
@@ -1368,7 +1572,14 @@ def cmd_cut_silence(args: argparse.Namespace) -> None:
         ),
         encoding="utf-8",
     )
-    ns = argparse.Namespace(work_dir=str(work_dir), plan=str(plan_path), out=args.out, include_bins=True)
+    ns = argparse.Namespace(
+        work_dir=str(work_dir),
+        plan=str(plan_path),
+        out=args.out,
+        include_bins=True,
+        auto_snap_silence=False,
+        auto_place_bcam=False,
+    )
     cmd_build_xml(ns)
 
 
@@ -1385,6 +1596,18 @@ def main() -> None:
     p_scan.add_argument("--skip-qc", action="store_true")
     p_scan.set_defaults(func=cmd_scan)
 
+    p_sync = sub.add_parser("sync-multicam", help="Auto-group and millisecond-sync A/B cameras via GCC-PHAT waveform")
+    p_sync.add_argument("work_dir")
+    p_sync.add_argument("--window-sec", type=float, default=1200.0, help="Max audio window per clip for cross-correlation (default 20 min)")
+    p_sync.add_argument("--min-zscore", type=float, default=8.5, help="Correlation confidence threshold")
+    p_sync.set_defaults(func=cmd_sync_multicam)
+
+    p_pa = sub.add_parser("prep-audio", help="Extract 1:1 exact-duration 32kbps MP3s for SyncGroup masters & pickups")
+    p_pa.add_argument("work_dir")
+    p_pa.add_argument("--clips", default="", help="Optional comma-separated clip_ids/filenames")
+    p_pa.add_argument("--bitrate", default="32k")
+    p_pa.set_defaults(func=cmd_prep_audio)
+
     p_log = sub.add_parser("log-shots", help="Generate structured Chinese shot_log.md/json via local Qwen3-VL-4B or cloud API")
     p_log.add_argument("work_dir")
     p_log.add_argument("--backend", choices=["local", "api"], default="local")
@@ -1398,6 +1621,7 @@ def main() -> None:
     p_log.add_argument("--concurrency", type=int, default=3, help="Concurrent API workers when --backend api")
     p_log.add_argument("--detail", choices=["auto", "high", "low"], default="auto", help="Vision image detail (keep auto/high for 2x2 filmstrips)")
     p_log.add_argument("--clips", default="", help="Comma-separated clip_ids or filenames")
+    p_log.add_argument("--only-broll", action="store_true", help="Only log pure B-roll clips (skip dialogue/sync groups)")
     p_log.add_argument("--skip-reject", action="store_true")
     p_log.add_argument("--force", action="store_true")
     p_log.set_defaults(func=cmd_log_shots)
@@ -1429,6 +1653,8 @@ def main() -> None:
     p_xml.add_argument("--plan", required=True, help="Path to cut_plan.json")
     p_xml.add_argument("--out", required=True, help="Output .xml path")
     p_xml.add_argument("--include-bins", action="store_true", default=True)
+    p_xml.add_argument("--auto-snap-silence", action="store_true", help="Snap approximate V1 in/out points to exact 25ms RMS speech boundaries")
+    p_xml.add_argument("--auto-place-bcam", action="store_true", help="Auto-place millisecond-synced B-Cam partner on V2 above V1 master clips")
     p_xml.set_defaults(func=cmd_build_xml)
 
     p_px = sub.add_parser("proxy", help="Generate clean NVENC short-GOP proxies (no LUT baked by default)")

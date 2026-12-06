@@ -1,37 +1,28 @@
-# LogCut Studio（Premiere Pro 大素材两级快剪 CLI + Skill）
+# LogCut Studio（Premiere Pro 多机位大素材极简工作流 CLI + Skill）
 
-一套极简、无网页壳子、无多余 LUT、**无需安装 PyTorch / Node.js** 的本地大素材剪辑工具链与 AI 对话 Skill，专为 **Adobe Premiere Pro** 处理几百 G 原始/灰片素材设计。所有运行时、模型、缓存与输出均锁定在所在目录，不占 C 盘，同时适配 **RTX 5060 (8GB)** 与 **RTX 5080 (16GB)**。
+一套 **<1 GB、零本地 AI 模型、免 PyTorch、免 Node.js、免多余 LUT** 的大体积原始/灰片素材预处理与多机位粗剪工具链，专为 **Adobe Premiere Pro** + AI 对话协作打造。
 
-## 两级工作流设计
+## 4 步实战架构（专为 A/B 多机位 + 同期补录 + B-roll 设计）
 
-1. **第一级（本地显卡离线跑，0 API 额度、不上传商业素材）**
-   - `cli/pr_pipe.py scan`：多线程扫描相机卡 + 解析 **Sony `M01.XML`**（机位、镜头、伽马、机内 `OK/NG`）+ 免 LUT 物理质检，输出 `manifest.json` 和 `summary.md`（标出 `A/B/C/REJECT` 与精确可用时间段）。
-   - `cli/pr_pipe.py log-shots`：启动便携版 **`llama.cpp` CUDA + `Qwen3-VL-4B-Instruct` (Q4_K_M, ~3.4GB 显存)**，以 ~1–2 秒/条的速度离线写出中文镜头台账 `shot_log.md`（景别、运镜、主体动作、环境光线、氛围用途），跑完自动退出并释放 100% 显存。同时支持 `--backend api --api-base ... --api-key ... --model ...` 接入任意 OpenAI 兼容多模态 API。
-   - `cli/pr_pipe.py transcribe`：本地 **Faster-Whisper CUDA**（纯 CTranslate2 + cuDNN，无需 PyTorch）批量生成带时间戳逐字稿 `transcripts.md`，8GB 显卡自动启省显存量化，跑完自动释放显存。
+1. **本地零模型建档与波形对齐**
+   - `cli/pr_pipe.py scan`：多线程扫描相机卡 + Sony `M01.XML` + 免 LUT 物理质检（剔除失焦/抖动/黑屏/过曝）+ 25ms 人声频段与静音边界映射。
+   - `cli/pr_pipe.py sync-multicam`：基于 **GCC-PHAT 波形互相关** 自动把同步录制的 A/B 机位（及外录录音机）按毫秒级精度锁成 `SyncGroup` 并选出最佳主音轨，同时分离出**单机补录同期**与**纯画面 B-roll**。
+2. **云端批量写 B-roll 中文台账（不占显卡显存）**
+   - `cli/pr_pipe.py log-shots --only-broll --backend api`：把纯画面 B-roll 的 2×2 时间戳拼图按 `--batch-size 6 --concurrency 3` 批量送给 OpenAI 兼容多模态接口（如本机 `DeepSeek Harness` `http://127.0.0.1:8788/v1` `deepseek-v4.1-flash`，自动绕过系统代理并带 429 重试），几分钟生成结构化 `shot_log.md`。（亦保留 `--backend local` 离线兜底能力。）
+3. **对话 Agent 统筹精选（听主音轨 + 精看候选拼图）**
+   - `cli/pr_pipe.py prep-audio`：只给每个 `SyncGroup` 的主音轨与单机补录导出严格 1:1 等长 32kbps 单声道 `.mp3`，听清语气与情绪又不重复听 B 机参考音。
+   - `cli/pr_pipe.py contact-sheet`：只对缩出的候选 B-roll 与关键镜头抽 1–3 张带时间戳拼图（或单条 1fps 细看条）亲眼核对构图、微表情和动作卡点。
+4. **多轨 Premiere Pro XML 导出 + 无 LUT 干净代理**
+   - `cli/pr_pipe.py build-xml --auto-snap-silence --auto-place-bcam`：自动把口播入出点吸附到精确 25ms 静音边界（根治听音频时间戳漂移防吞字）、自动按毫秒偏移把对齐好的 B 机铺到 `V2`、叠加 B-roll 与禁用备选 `V3`，导出标准 Premiere Pro 2026 FCP7 XMEML v5 + 同步 `.srt`。
+   - `cli/pr_pipe.py cut-silence`：按音频响度直接去停顿气口输出 PR XML。
+   - `cli/pr_pipe.py proxy`：NVENC 短 GOP 无 B 帧干净代理（默认不套 LUT，保帧率/时间码与最多 4 声道）。
 
-2. **第二级（对话中由强模型精看候选拼图 + 输出多轨 Premiere Pro XML）**
-   - AI 先秒读几百 KB 的 `summary.md`、`shot_log.md`、`transcripts.md`，从几百条素材中锁出 10–30 条候选；
-   - `cli/pr_pipe.py contact-sheet`：仅把候选抽成 1–3 张带时间戳拼图（或对关键镜按 1fps 抽细看条），让对话里的强模型亲眼核对构图、表情与卡点，既省额度又真正看懂素材；
-   - `cli/pr_pipe.py build-xml`：编译 `cut_plan.json`（`V1` 主线、`V2` B-roll 覆盖、`V3` 禁用备选、分箱、双向音画链接 + 同步 `.srt` 字幕）为 **Premiere Pro 2026 FCP7 XMEML v5**；
-   - `cli/pr_pipe.py cut-silence`：按音频响度直接去停顿/气口输出 PR XML；
-   - `cli/pr_pipe.py proxy`：NVENC 短 GOP 无 B 帧干净代理（默认不套 LUT，保留帧率/时间码与最多 4 声道音频）。
+## 新电脑极速部署（约 1–2 分钟，<1 GB）
 
-## 快速部署（Windows，新电脑约 3–5 分钟）
-
-1. 克隆本仓库到 D 盘或 E 盘（避开 C 盘）：
+1. 克隆仓库到 D/E 盘（避开 C 盘）：
    ```powershell
    git clone https://github.com/PECO127/LogCutStudio.git D:\LogCutStudio
    ```
-2. 双击运行 `install_from_source.bat`（自动安装轻量 Python 依赖、下载便携 FFmpeg、`llama.cpp` CUDA 与 ModelScope 高速通道的 `Qwen3-VL-4B`）。
+2. 运行 `install_from_source.bat`（只装 OpenCV + NumPy + 便携 FFmpeg，不装 PyTorch、不装 Node.js、不装本地大模型）。
 3. 将 `skills\premiere-footage-pipeline` 复制到 `C:\Users\<用户名>\.gemini\config\skills\`。
-4. 以后开新对话直接发素材目录和剪辑想法即可自动调用。
-
-## 仓库目录结构
-
-- `cli/pr_pipe.py` — 统一 CLI 入口（`scan` / `log-shots` / `transcribe` / `contact-sheet` / `build-xml` / `cut-silence` / `proxy`）
-- `cli/media_probe.py` — 多线程 `ffprobe` 与 Sony `M01.XML` 解析
-- `cli/premiere_xml.py` — Premiere Pro FCP7 XMEML v5 & SRT 工具
-- `cli/whisper_asr.py` — 免 PyTorch / 免 PyAV 的 Faster-Whisper CUDA 封装
-- `skills/premiere-footage-pipeline/SKILL.md` — Antigravity 对话工作流 Skill
-- `premiere_scripts/` — Premiere Pro `.jsx` 实用脚本（含一键批量挂载代理 `01_BatchAttachProxies.jsx`）
-- `tests/test_pipeline.py` — 单元测试
+4. 直接在对话中丢素材路径和剪辑要求即可。

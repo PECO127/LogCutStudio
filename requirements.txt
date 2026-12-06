@@ -1,7 +1,4 @@
-# Slim CLI dependencies (NO PyTorch, NO FastAPI, NO Node.js required!)
+# Ultra-lean CLI dependencies (<1 GB total with FFmpeg, ZERO PyTorch, ZERO local AI models!)
 opencv-python-headless>=4.10.0
 numpy>=2.0.0
-faster-whisper>=1.1.0
-nvidia-cublas-cu12
-nvidia-cudnn-cu12
 pytest>=8.3.0
